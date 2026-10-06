@@ -1,10 +1,12 @@
 from typing import Any, Dict, List, Optional
 
 from sqlalchemy import and_, func
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.core.enum.chat import ChatRoomType
+from app.core.enum.chat import ChatEncryptionMode, ChatEncryptionState, ChatRoomType
 from app.core.enum.user import JoinStatus
+from app.crud.crud_chat_e2ee import mark_room_rotation_required
 from app.models.chat import ChatParticipant, ChatRoom, Message, MessageReadStatus
 from app.models.user import User
 
@@ -12,11 +14,21 @@ from app.models.user import User
 MAX_CHAT_PARTICIPANTS = 50
 
 
+class MessageConflict(ValueError):
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
 def get_chat_room(db: Session, room_id: int):
     return db.query(ChatRoom).filter(ChatRoom.id == room_id).first()
 
 
-def get_existing_private_room(db: Session, user_ids: List[int]):
+def get_existing_private_room(
+    db: Session,
+    user_ids: List[int],
+    encryption_mode: ChatEncryptionMode = ChatEncryptionMode.PLAINTEXT,
+):
     unique_user_ids = sorted(set(user_ids))
     if len(unique_user_ids) != 2:
         return None
@@ -39,6 +51,7 @@ def get_existing_private_room(db: Session, user_ids: List[int]):
         .filter(
             ChatRoom.id.in_(candidate_room_ids),
             ChatRoom.room_type == ChatRoomType.PRIVATE.value,
+            ChatRoom.encryption_mode == encryption_mode.value,
         )
         .all()
     ):
@@ -69,14 +82,32 @@ def get_eligible_user_ids(db: Session, user_ids: List[int]) -> set[int]:
     }
 
 
-def create_chat_room(db: Session, title: str, user_ids: List[int], owner_id: int):
+def create_chat_room(
+    db: Session,
+    title: str,
+    user_ids: List[int],
+    owner_id: int,
+    encryption_mode: ChatEncryptionMode = ChatEncryptionMode.PLAINTEXT,
+):
     unique_user_ids = sorted(set(user_ids))
     room_type = (
         ChatRoomType.PRIVATE.value
         if len(unique_user_ids) == 2
         else ChatRoomType.GROUP.value
     )
-    room = ChatRoom(title=title.strip(), owner_id=owner_id, room_type=room_type)
+    encryption_state = (
+        ChatEncryptionState.KEY_PENDING.value
+        if encryption_mode == ChatEncryptionMode.E2EE
+        else ChatEncryptionState.DISABLED.value
+    )
+    room = ChatRoom(
+        title=title.strip(),
+        owner_id=owner_id,
+        room_type=room_type,
+        encryption_mode=encryption_mode.value,
+        encryption_state=encryption_state,
+        current_key_version=0,
+    )
     try:
         db.add(room)
         db.flush()
@@ -125,6 +156,11 @@ def serialize_message(db: Session, message: Message) -> Dict[str, Any]:
         "user_id": message.user_id,
         "content": message.content,
         "file_id": message.file_id,
+        "encryption_version": message.encryption_version,
+        "ciphertext": message.ciphertext,
+        "nonce": message.nonce,
+        "key_version": message.key_version,
+        "client_message_id": message.client_message_id,
         "created_at": message.created_at,
         "unread_count": unread_count,
     }
@@ -159,7 +195,13 @@ def serialize_room(db: Session, room: ChatRoom, user_id: int) -> Dict[str, Any]:
         "room_type": room.room_type,
         "participant_count": participant_count,
         "notice": room.notice,
+        "encryption_mode": room.encryption_mode,
+        "encryption_state": room.encryption_state,
+        "current_key_version": room.current_key_version,
         "last_message": last_message.content if last_message else None,
+        "last_message_encryption_version": (
+            last_message.encryption_version if last_message else 0
+        ),
         "last_message_time": last_message.created_at if last_message else room.created_at,
         "unread_count": unread_count,
         "created_at": room.created_at,
@@ -243,6 +285,8 @@ def add_participants(db: Session, room: ChatRoom, user_ids: List[int]):
     )
     if final_count > 2:
         room.room_type = ChatRoomType.GROUP.value
+    if new_user_ids:
+        mark_room_rotation_required(room)
     db.commit()
     db.refresh(room)
     return new_user_ids
@@ -252,14 +296,65 @@ def add_message(
     db: Session,
     room_id: int,
     user_id: int,
-    content: str,
+    content: Optional[str],
     file_id: Optional[int] = None,
+    encryption_version: int = 0,
+    ciphertext: Optional[str] = None,
+    nonce: Optional[str] = None,
+    key_version: Optional[int] = None,
+    client_message_id: Optional[str] = None,
 ):
+    if client_message_id is not None:
+        existing_message = (
+            db.query(Message)
+            .filter(
+                Message.room_id == room_id,
+                Message.client_message_id == client_message_id,
+            )
+            .first()
+        )
+        if existing_message is not None:
+            if (
+                existing_message.user_id != user_id
+                or existing_message.encryption_version != encryption_version
+                or existing_message.ciphertext != ciphertext
+                or existing_message.nonce != nonce
+                or existing_message.key_version != key_version
+                or existing_message.file_id != file_id
+            ):
+                raise MessageConflict(
+                    "CLIENT_MESSAGE_ID_CONFLICT",
+                    "client_message_id is already used by another payload",
+                )
+            return serialize_message(db, existing_message)
+
+    if encryption_version == 1 and nonce is not None and key_version is not None:
+        nonce_exists = (
+            db.query(Message.id)
+            .filter(
+                Message.room_id == room_id,
+                Message.key_version == key_version,
+                Message.nonce == nonce,
+            )
+            .first()
+            is not None
+        )
+        if nonce_exists:
+            raise MessageConflict(
+                "ENCRYPTION_NONCE_CONFLICT",
+                "nonce is already used for this room key version",
+            )
+
     message = Message(
         room_id=room_id,
         user_id=user_id,
         content=content,
         file_id=file_id,
+        encryption_version=encryption_version,
+        ciphertext=ciphertext,
+        nonce=nonce,
+        key_version=key_version,
+        client_message_id=client_message_id,
     )
     try:
         db.add(message)
@@ -288,6 +383,31 @@ def add_message(
         db.commit()
         db.refresh(message)
         return serialize_message(db, message)
+    except IntegrityError as exc:
+        db.rollback()
+        if client_message_id is not None:
+            existing_message = (
+                db.query(Message)
+                .filter(
+                    Message.room_id == room_id,
+                    Message.client_message_id == client_message_id,
+                )
+                .first()
+            )
+            if (
+                existing_message is not None
+                and existing_message.user_id == user_id
+                and existing_message.encryption_version == encryption_version
+                and existing_message.ciphertext == ciphertext
+                and existing_message.nonce == nonce
+                and existing_message.key_version == key_version
+                and existing_message.file_id == file_id
+            ):
+                return serialize_message(db, existing_message)
+        raise MessageConflict(
+            "MESSAGE_ENCRYPTION_CONFLICT",
+            "client_message_id or nonce is already used by another payload"
+        ) from exc
     except Exception:
         db.rollback()
         raise
@@ -311,6 +431,11 @@ def get_messages(db: Session, room_id: int, limit: int = 50, offset: int = 0):
             "user_id": message.user_id,
             "content": message.content,
             "file_id": message.file_id,
+            "encryption_version": message.encryption_version,
+            "ciphertext": message.ciphertext,
+            "nonce": message.nonce,
+            "key_version": message.key_version,
+            "client_message_id": message.client_message_id,
             "created_at": message.created_at,
             "unread_count": unread_counts.get(message.id, 0),
         }
@@ -418,6 +543,7 @@ def remove_participant(db: Session, room: ChatRoom, user_id: int):
         return False
     _delete_participant_receipts(db, room.id, user_id)
     db.delete(participant)
+    mark_room_rotation_required(room)
     db.commit()
     return True
 
@@ -447,6 +573,8 @@ def leave_chat_room(db: Session, room: ChatRoom, user_id: int):
         db.delete(room)
     elif room.owner_id == user_id:
         room.owner_id = remaining[0].user_id
+    if remaining:
+        mark_room_rotation_required(room)
     db.commit()
     return True
 

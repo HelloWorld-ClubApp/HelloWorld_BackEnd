@@ -8,9 +8,20 @@ from alembic import context
 from sqlalchemy import create_engine
 from app.core.config import settings
 from app.core.database import Base
-import pkgutil
-from app.models import *  # 모든 모델을 임포트하여 Alembic이 인식하도록 함
-import app.models as models
+from app.models.chat import (
+    ChatParticipant,
+    ChatRoom,
+    ChatRoomKeyEnvelope,
+    Message,
+    MessageReadStatus,
+    UserDeviceKey,
+)
+from app.models.contest import Category, Contest, ContestCategory, Host
+from app.models.feed import Feed
+from app.models.file import File
+from app.models.post import Comment, Like, Post, PostFile, PostReadLog
+from app.models.schedule import Idea, Schedule
+from app.models.user import EmailVerification, Permission, Role, RolePermission, User
 
 # this is the Alembic Config object, which provides
 # access to the values within the .ini file in use.
@@ -46,7 +57,7 @@ def run_migrations_offline() -> None:
     script output.
 
     """
-    url = config.get_main_option("sqlalchemy.url")
+    url = str(settings.DATABASE_URL)
     context.configure(
         url=url,
         target_metadata=target_metadata,

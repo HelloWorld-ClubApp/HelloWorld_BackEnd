@@ -14,7 +14,7 @@ from app.core.file_paths import UPLOAD_DIR, ensure_upload_dir
 # ==========================================
 from app.models.file import File 
 from app.models.user import User, Role, Permission, RolePermission, EmailVerification
-from app.models.chat import ChatRoom, Message # (ChatParticipant는 chat.py 안에 있다고 가정)
+from app.models.chat import ChatRoom, ChatRoomKeyEnvelope, Message, UserDeviceKey
 from app.models.contest import Host, Category, Contest, ContestCategory
 from app.models.post import Post, PostFile, PostReadLog, Like, Comment
 from app.models.schedule import Schedule, Idea
@@ -22,7 +22,7 @@ from app.core.enum.user import RoleName
 # ==========================================
 # 라우터(API) 임포트
 # ==========================================
-from app.api.v1 import auth, home, schedules, posts, users, likes, chats, files, feed
+from app.api.v1 import auth, chat_e2ee, home, schedules, posts, users, likes, chats, files, feed
 
 def init_seed_data():
     """서버 시작 시 필수 기초 데이터(Seed Data)를 DB에 넣는 함수"""
@@ -89,6 +89,7 @@ app.include_router(posts.router, prefix="/api/v1/posts", tags=["Posts"])
 app.include_router(users.router, prefix="/api/v1/users", tags=["Users"])
 app.include_router(likes.router, prefix="/api/v1/posts", tags=["Likes"])
 app.include_router(chats.router, prefix="/api/v1/chats", tags=["Chats"])
+app.include_router(chat_e2ee.router, prefix="/api/v1/chats", tags=["Chat E2EE"])
 app.include_router(files.router, prefix="/api/v1/files", tags=["Files"])
 # [MY_003] 아이디어 노트 게시판 라우터 추가 (작성자: 천석훈, 김세연, 문호성, 강기민)
 app.include_router(ideas.router, prefix="/api/v1/ideas", tags=["Ideas"])

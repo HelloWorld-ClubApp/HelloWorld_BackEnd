@@ -158,6 +158,15 @@ async def share_feed(
         )
         
     # 메시지 생성 실패
+    if error == "E2EE_CLIENT_ENCRYPTION_REQUIRED":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": error,
+                "message": "Encrypt the feed share payload on the client and send it as an E2EE message.",
+            },
+        )
+
     if message is None:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,

@@ -3,7 +3,8 @@ from sqlalchemy.orm import Session
 from app.models.feed import Feed
 from app.schemas.feed import FeedCreate, FeedUpdate
 from app.models.file import File
-from app.crud.crud_chat import is_participant, add_message
+from app.core.enum.chat import ChatEncryptionMode
+from app.crud.crud_chat import add_message, get_chat_room, is_participant
 
 
 def normalize_file_url(file_url: str) -> str:
@@ -186,6 +187,10 @@ def share_feed_to_chat(
         user_id
     ):
         return None, "NOT_PARTICIPANT"
+
+    room = get_chat_room(db, room_id)
+    if room is not None and room.encryption_mode == ChatEncryptionMode.E2EE.value:
+        return None, "E2EE_CLIENT_ENCRYPTION_REQUIRED"
 
     # 3. 기존 메시지 생성 로직 재사용
     message = add_message(

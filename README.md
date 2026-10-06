@@ -728,11 +728,16 @@ DELETE_MESSAGE
 PARTICIPANTS_UPDATED
 ROOM_UPDATED
 NOTICE_UPDATED
+E2EE_STATE_UPDATED
+E2EE_KEY_UPDATED
 ERROR
 ```
 
-현재 HTTPS/WSS 전송 구간은 보호되지만 메시지는 DB에 평문으로 저장됩니다.
-프론트엔드 키 관리가 필요한 종단 간 암호화는 아직 적용되지 않았습니다.
+기존 채팅은 평문 호환 모드로 유지됩니다. E2EE 방을 위한 기기 공개키,
+방 키 봉투, 키 회전, 암호문 메시지와 암호화 파일 저장 API가 준비되어
+있습니다. 실제 암복호화와 개인키 보관은 프론트엔드가 구현해야 하며,
+연동 완료 전에는 E2EE 기능으로 표시하면 안 됩니다. 프로토콜과 API 계약은
+[`docs/chat-api.md`](docs/chat-api.md)의 E2EE 항목을 참고하세요.
 
 ### New Message Flow
 

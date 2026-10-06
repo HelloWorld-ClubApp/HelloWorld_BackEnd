@@ -113,3 +113,14 @@ def upload_bytes_to_storage(
         object_key=object_key,
         file_url=build_public_file_url(object_key),
     )
+
+
+def delete_object_from_storage(object_key: str) -> None:
+    try:
+        get_s3_client().delete_object(
+            Bucket=settings.SUPABASE_STORAGE_BUCKET,
+            Key=object_key,
+        )
+    except Exception:
+        # Cleanup is best-effort and must not hide the original database error.
+        pass

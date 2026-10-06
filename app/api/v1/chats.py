@@ -16,8 +16,8 @@ from sqlalchemy.orm import Session
 
 from app.api.dependencies import get_current_user, get_user_from_access_token
 from app.core.database import SessionLocal, get_db
-from app.core.enum.chat import ChatRoomType
-from app.crud import crud_chat
+from app.core.enum.chat import ChatEncryptionMode, ChatEncryptionState, ChatRoomType
+from app.crud import crud_chat, crud_file
 from app.models.chat import ChatRoom
 from app.models.user import User
 from app.schemas.chat import (
@@ -45,6 +45,106 @@ def _event_json(event_type: str, data) -> str:
         jsonable_encoder({"type": event_type, "data": data}),
         ensure_ascii=False,
     )
+
+
+def _validate_message_for_room(
+    db: Session,
+    room: ChatRoom,
+    data: MessageCreate,
+) -> None:
+    if room.encryption_mode == ChatEncryptionMode.PLAINTEXT.value:
+        if data.encryption_version != 0:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "PLAINTEXT_ROOM",
+                    "message": "Encrypted payloads require an E2EE room.",
+                },
+            )
+    else:
+        if room.encryption_state != ChatEncryptionState.ACTIVE.value:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": room.encryption_state,
+                    "message": "The room cannot accept messages until its E2EE key is ready.",
+                    "current_key_version": room.current_key_version,
+                },
+            )
+        if data.encryption_version != 1:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "E2EE_REQUIRED",
+                    "message": "Plaintext messages are not allowed in an E2EE room.",
+                },
+            )
+        if data.key_version != room.current_key_version:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "STALE_KEY_VERSION",
+                    "message": "Encrypt with the room's current key version.",
+                    "current_key_version": room.current_key_version,
+                },
+            )
+
+    if data.file_id is None:
+        return
+    file_obj = crud_file.get_file_by_id(db, data.file_id)
+    if file_obj is None:
+        raise HTTPException(status_code=404, detail="Attached file not found.")
+    if room.encryption_mode == ChatEncryptionMode.E2EE.value:
+        if not (
+            file_obj.is_encrypted
+            and file_obj.chat_room_id == room.id
+            and file_obj.encryption_version == data.encryption_version
+            and file_obj.key_version == data.key_version
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "INVALID_ENCRYPTED_FILE",
+                    "message": "Use an encrypted file uploaded for this room and key version.",
+                },
+            )
+    elif file_obj.is_encrypted:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "ENCRYPTED_FILE_IN_PLAINTEXT_ROOM",
+                "message": "Encrypted chat files cannot be attached to plaintext rooms.",
+            },
+        )
+
+
+def _create_message(
+    db: Session,
+    room: ChatRoom,
+    user_id: int,
+    data: MessageCreate,
+):
+    _validate_message_for_room(db, room, data)
+    try:
+        return crud_chat.add_message(
+            db,
+            room_id=room.id,
+            user_id=user_id,
+            content=data.content,
+            file_id=data.file_id,
+            encryption_version=data.encryption_version,
+            ciphertext=data.ciphertext,
+            nonce=data.nonce,
+            key_version=data.key_version,
+            client_message_id=(
+                str(data.client_message_id) if data.client_message_id is not None else None
+            ),
+        )
+    except crud_chat.MessageConflict as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={"code": exc.code, "message": str(exc)},
+        ) from exc
 
 
 def _get_participant_room(db: Session, room_id: int, user_id: int) -> ChatRoom:
@@ -102,7 +202,11 @@ def create_room(
     _validate_invited_users(db, user_ids)
 
     if len(user_ids) == 2:
-        existing_room = crud_chat.get_existing_private_room(db, user_ids)
+        existing_room = crud_chat.get_existing_private_room(
+            db,
+            user_ids,
+            encryption_mode=data.encryption_mode,
+        )
         if existing_room is not None:
             return crud_chat.serialize_room(db, existing_room, current_user.id)
 
@@ -111,6 +215,7 @@ def create_room(
         title=data.title,
         user_ids=user_ids,
         owner_id=current_user.id,
+        encryption_mode=data.encryption_mode,
     )
     return crud_chat.serialize_room(db, room, current_user.id)
 
@@ -141,6 +246,14 @@ async def invite_participants(
     current_user: User = Depends(get_current_user),
 ):
     room = _get_participant_room(db, room_id, current_user.id)
+    if (
+        room.encryption_mode == ChatEncryptionMode.E2EE.value
+        and room.owner_id != current_user.id
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Only the room owner may invite participants to an E2EE room.",
+        )
     _validate_invited_users(db, data.user_ids)
     try:
         added_user_ids = crud_chat.add_participants(db, room, data.user_ids)
@@ -217,14 +330,8 @@ async def send_message(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    _get_participant_room(db, room_id, current_user.id)
-    message = crud_chat.add_message(
-        db,
-        room_id=room_id,
-        user_id=current_user.id,
-        content=data.content,
-        file_id=data.file_id,
-    )
+    room = _get_participant_room(db, room_id, current_user.id)
+    message = _create_message(db, room, current_user.id, data)
     message_response = MessageResponse.model_validate(message)
     await manager.broadcast(
         _event_json("NEW_MESSAGE", message_response.model_dump(mode="json")),
@@ -309,12 +416,15 @@ async def _handle_websocket(
 
                 if event_type == "NEW_MESSAGE":
                     message_in = MessageCreate.model_validate(payload)
-                    message = crud_chat.add_message(
+                    room = crud_chat.get_chat_room(db, room_id)
+                    if room is None:
+                        await websocket.close(code=4404)
+                        break
+                    message = _create_message(
                         db,
-                        room_id=room_id,
-                        user_id=authenticated_user_id,
-                        content=message_in.content,
-                        file_id=message_in.file_id,
+                        room,
+                        authenticated_user_id,
+                        message_in,
                     )
                     message_response = MessageResponse.model_validate(message)
                     await manager.broadcast(
@@ -345,6 +455,13 @@ async def _handle_websocket(
             except (json.JSONDecodeError, ValidationError) as exc:
                 await websocket.send_text(
                     _event_json("ERROR", {"message": "잘못된 이벤트 형식입니다.", "detail": str(exc)})
+                )
+            except HTTPException as exc:
+                await websocket.send_text(
+                    _event_json(
+                        "ERROR",
+                        {"status_code": exc.status_code, "detail": exc.detail},
+                    )
                 )
     except WebSocketDisconnect:
         pass
