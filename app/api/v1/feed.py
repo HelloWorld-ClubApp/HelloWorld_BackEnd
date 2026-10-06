@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.crud import crud_feed
 from app.schemas.feed import FeedCreate, FeedResponse, FeedUpdate, FeedDetailResponse, FeedShareRequest
+from app.schemas.chat import MessageResponse
 from app.api.dependencies import get_current_user
 from app.models.user import User
 from app.utils.ws_manager import manager
@@ -164,15 +165,10 @@ async def share_feed(
         )
 
     # WebSocket 전송 데이터
+    message_response = MessageResponse.model_validate(message)
     broadcast_data = {
         "type": "NEW_MESSAGE",
-        "data": {
-            "message_id": message.id,
-            "user_id": current_user.id,
-            "content": message.content,
-            "file_id": message.file_id,
-            "created_at": str(message.created_at)
-        }
+        "data": message_response.model_dump(mode="json"),
     }
 
     await manager.broadcast(
@@ -185,7 +181,7 @@ async def share_feed(
 
     return {
         "message": "피드가 채팅방에 공유되었습니다.",
-        "message_id": message.id,
+        "message_id": message_response.id,
         "room_id": data.room_id,
-        "file_id": message.file_id
+        "file_id": message_response.file_id
     }

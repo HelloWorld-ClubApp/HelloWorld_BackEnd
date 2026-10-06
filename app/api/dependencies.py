@@ -3,6 +3,7 @@
 from fastapi import Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
 from sqlalchemy.orm import Session
+from typing import Optional
 import jwt
 from jwt.exceptions import InvalidTokenError
 from app.core.database import SessionLocal
@@ -13,6 +14,21 @@ from app.core.enum.user import JOIN_APPROVER_ROLE_NAMES
 
 # 토큰을 받을 API 주소 설정
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login")
+
+
+def get_user_from_access_token(db: Session, token: str) -> Optional[User]:
+    try:
+        payload = jwt.decode(token, settings.SECRET_KEY, algorithms=["HS256"])
+        student_id: str | None = payload.get("sub")
+        if student_id is None:
+            return None
+    except InvalidTokenError:
+        return None
+
+    user = crud_user.get_user_by_student_id(db, student_id=student_id)
+    if user is None or user.is_deleted:
+        return None
+    return user
 
 def get_db():
     """DB 세션을 생성하고 요청이 끝나면 닫아줍니다."""
@@ -33,17 +49,7 @@ def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(
         headers={"WWW-Authenticate": "Bearer"},
     )
     
-    try:
-        # 토큰 해독
-        payload = jwt.decode(token, settings.SECRET_KEY, algorithms=["HS256"])
-        student_id: str | None = payload.get("sub")
-        if student_id is None:
-            raise credentials_exception
-    except InvalidTokenError:
-        raise credentials_exception
-
-    # DB에서 유저 확인
-    user = crud_user.get_user_by_student_id(db, student_id=student_id)
+    user = get_user_from_access_token(db, token)
     if user is None:
         raise credentials_exception
         

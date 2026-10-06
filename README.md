@@ -712,8 +712,12 @@ WebSocket
 WebSocket Endpoint:
 
 ```text
-/api/v1/chats/ws/{room_id}/{user_id}
+/api/v1/chats/ws/{room_id}?token={access_token}
 ```
+
+URL의 `user_id`는 인증 정보로 신뢰하지 않습니다. 서버는 JWT 사용자와
+채팅방 참여 여부를 모두 검증합니다. REST/WebSocket 요청과 이벤트의 전체
+계약은 [`docs/chat-api.md`](docs/chat-api.md)를 참고하세요.
 
 ### Event Types
 
@@ -721,9 +725,14 @@ WebSocket Endpoint:
 NEW_MESSAGE
 READ_UPDATE
 DELETE_MESSAGE
-INFO
+PARTICIPANTS_UPDATED
+ROOM_UPDATED
+NOTICE_UPDATED
 ERROR
 ```
+
+현재 HTTPS/WSS 전송 구간은 보호되지만 메시지는 DB에 평문으로 저장됩니다.
+프론트엔드 키 관리가 필요한 종단 간 암호화는 아직 적용되지 않았습니다.
 
 ### New Message Flow
 

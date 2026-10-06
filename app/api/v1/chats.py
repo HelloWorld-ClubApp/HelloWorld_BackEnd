@@ -1,128 +1,367 @@
-# 채팅 관리 API (Chat_001~003)
-# 작성자 : 엄인섭
 import json
-from fastapi import APIRouter, Depends, status, WebSocket, WebSocketDisconnect, HTTPException
+from typing import List, Optional
+
+from fastapi import (
+    APIRouter,
+    Depends,
+    HTTPException,
+    Query,
+    WebSocket,
+    WebSocketDisconnect,
+    status,
+)
+from fastapi.encoders import jsonable_encoder
+from pydantic import ValidationError
 from sqlalchemy.orm import Session
-from typing import List
-from app.core.database import get_db
-from app.api.dependencies import get_current_user
-from app.schemas.chat import ChatRoomCreate, MessageCreate, ChatRoomResponse, MessageResponse
+
+from app.api.dependencies import get_current_user, get_user_from_access_token
+from app.core.database import SessionLocal, get_db
+from app.core.enum.chat import ChatRoomType
 from app.crud import crud_chat
+from app.models.chat import ChatRoom
 from app.models.user import User
-from app.utils.ws_manager import manager
-from app.core.database import SessionLocal
-from app.schemas.chat import ChatCloudFileResponse
+from app.schemas.chat import (
+    ChatCloudFileResponse,
+    ChatNoticeUpdate,
+    ChatParticipantAddRequest,
+    ChatParticipantResponse,
+    ChatReadRequest,
+    ChatReadResponse,
+    ChatRoomCreate,
+    ChatRoomResponse,
+    ChatRoomUpdate,
+    MessageCreate,
+    MessageResponse,
+)
 from app.services import chat_service
+from app.utils.ws_manager import manager
+
 
 router = APIRouter()
 
-# [Chat_001] 내 채팅 목록 조회
+
+def _event_json(event_type: str, data) -> str:
+    return json.dumps(
+        jsonable_encoder({"type": event_type, "data": data}),
+        ensure_ascii=False,
+    )
+
+
+def _get_participant_room(db: Session, room_id: int, user_id: int) -> ChatRoom:
+    room = crud_chat.get_chat_room(db, room_id)
+    if room is None:
+        raise HTTPException(status_code=404, detail="채팅방을 찾을 수 없습니다.")
+    if not crud_chat.is_participant(db, room_id, user_id):
+        raise HTTPException(status_code=403, detail="채팅방 참여자만 접근할 수 있습니다.")
+    return room
+
+
+def _get_owned_room(db: Session, room_id: int, user_id: int) -> ChatRoom:
+    room = _get_participant_room(db, room_id, user_id)
+    if room.owner_id != user_id:
+        raise HTTPException(status_code=403, detail="채팅방 방장만 수행할 수 있습니다.")
+    return room
+
+
+def _validate_invited_users(db: Session, user_ids: List[int]):
+    unique_user_ids = set(user_ids)
+    eligible_user_ids = crud_chat.get_eligible_user_ids(db, list(unique_user_ids))
+    invalid_user_ids = sorted(unique_user_ids - eligible_user_ids)
+    if invalid_user_ids:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "message": "초대할 수 없는 사용자 ID가 포함되어 있습니다.",
+                "user_ids": invalid_user_ids,
+            },
+        )
+
+
 @router.get("", response_model=List[ChatRoomResponse], summary="내 채팅방 목록 조회")
 @router.get("/", response_model=List[ChatRoomResponse], include_in_schema=False)
 def get_my_chat_rooms(
+    room_type: Optional[ChatRoomType] = Query(None, description="PRIVATE 또는 GROUP"),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
 ):
-    return crud_chat.get_user_rooms(db, current_user.id)
+    return crud_chat.get_user_rooms(db, current_user.id, room_type=room_type)
+
 
 @router.post("", response_model=ChatRoomResponse, status_code=status.HTTP_201_CREATED, summary="채팅방 생성")
 @router.post("/", response_model=ChatRoomResponse, status_code=status.HTTP_201_CREATED, include_in_schema=False)
 def create_room(
     data: ChatRoomCreate,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
 ):
-    if current_user.id not in data.user_ids:
-        data.user_ids.append(current_user.id)
-        
-    # 1:1 채팅인 경우 기존 방 확인
-    if len(data.user_ids) == 2:
-        existing_room = crud_chat.get_existing_private_room(db, data.user_ids)
-        if existing_room:
-            return existing_room # 기존 방 반환
+    user_ids = sorted(set(data.user_ids + [current_user.id]))
+    if len(user_ids) < 2:
+        raise HTTPException(status_code=400, detail="본인 외에 한 명 이상 초대해야 합니다.")
+    if len(user_ids) > crud_chat.MAX_CHAT_PARTICIPANTS:
+        raise HTTPException(status_code=400, detail="채팅방은 최대 50명까지 참여할 수 있습니다.")
+    _validate_invited_users(db, user_ids)
 
-    return crud_chat.create_chat_room(db, data.title, data.user_ids)
+    if len(user_ids) == 2:
+        existing_room = crud_chat.get_existing_private_room(db, user_ids)
+        if existing_room is not None:
+            return crud_chat.serialize_room(db, existing_room, current_user.id)
 
-# [Chat_003] 메시지 전송
+    room = crud_chat.create_chat_room(
+        db,
+        title=data.title,
+        user_ids=user_ids,
+        owner_id=current_user.id,
+    )
+    return crud_chat.serialize_room(db, room, current_user.id)
+
+
+@router.get(
+    "/{room_id}/participants",
+    response_model=List[ChatParticipantResponse],
+    summary="채팅방 참여자 조회",
+)
+def get_participants(
+    room_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _get_participant_room(db, room_id, current_user.id)
+    return crud_chat.get_room_participants(db, room_id)
+
+
+@router.post(
+    "/{room_id}/participants",
+    response_model=ChatRoomResponse,
+    summary="채팅방 참여자 초대",
+)
+async def invite_participants(
+    room_id: int,
+    data: ChatParticipantAddRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    room = _get_participant_room(db, room_id, current_user.id)
+    _validate_invited_users(db, data.user_ids)
+    try:
+        added_user_ids = crud_chat.add_participants(db, room, data.user_ids)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    room_data = crud_chat.serialize_room(db, room, current_user.id)
+    await manager.broadcast(
+        _event_json(
+            "PARTICIPANTS_UPDATED",
+            {"room_id": room_id, "added_user_ids": added_user_ids, "removed_user_id": None},
+        ),
+        room_id,
+    )
+    return room_data
+
+
+@router.delete("/{room_id}/participants/{user_id}", summary="채팅방 참여자 강퇴")
+async def kick_participant(
+    room_id: int,
+    user_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    room = _get_owned_room(db, room_id, current_user.id)
+    if user_id == current_user.id:
+        raise HTTPException(status_code=400, detail="방장은 강퇴할 수 없습니다. 채팅방 나가기를 사용하세요.")
+    if not crud_chat.remove_participant(db, room, user_id):
+        raise HTTPException(status_code=404, detail="채팅방 참여자를 찾을 수 없습니다.")
+
+    await manager.broadcast(
+        _event_json(
+            "PARTICIPANTS_UPDATED",
+            {"room_id": room_id, "added_user_ids": [], "removed_user_id": user_id},
+        ),
+        room_id,
+    )
+    await manager.disconnect_user(room_id, user_id)
+    return {"message": "참여자를 강퇴했습니다.", "user_id": user_id}
+
+
+@router.patch("/{room_id}", response_model=ChatRoomResponse, summary="채팅방 이름 변경")
+async def rename_room(
+    room_id: int,
+    data: ChatRoomUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    room = _get_owned_room(db, room_id, current_user.id)
+    room = crud_chat.rename_chat_room(db, room, data.title)
+    room_data = crud_chat.serialize_room(db, room, current_user.id)
+    await manager.broadcast(_event_json("ROOM_UPDATED", room_data), room_id)
+    return room_data
+
+
+@router.put("/{room_id}/notice", response_model=ChatRoomResponse, summary="채팅방 공지 설정/해제")
+async def update_notice(
+    room_id: int,
+    data: ChatNoticeUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    room = _get_owned_room(db, room_id, current_user.id)
+    room = crud_chat.update_chat_notice(db, room, data.notice)
+    room_data = crud_chat.serialize_room(db, room, current_user.id)
+    await manager.broadcast(_event_json("NOTICE_UPDATED", room_data), room_id)
+    return room_data
+
+
 @router.post("/{room_id}/messages", response_model=MessageResponse, summary="채팅 메시지 전송")
-def send_message(
+async def send_message(
     room_id: int,
     data: MessageCreate,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
 ):
-    # 해당 방의 참여자인지 확인하는 로직 추가 권장 (Security)
-    return crud_chat.add_message(db, room_id, current_user.id, data.content, data.file_id)
+    _get_participant_room(db, room_id, current_user.id)
+    message = crud_chat.add_message(
+        db,
+        room_id=room_id,
+        user_id=current_user.id,
+        content=data.content,
+        file_id=data.file_id,
+    )
+    message_response = MessageResponse.model_validate(message)
+    await manager.broadcast(
+        _event_json("NEW_MESSAGE", message_response.model_dump(mode="json")),
+        room_id,
+    )
+    return message_response
 
-# [Chat_003] 메시지 내역 조회
+
 @router.get("/{room_id}/messages", response_model=List[MessageResponse], summary="채팅방 메시지 조회")
 def get_messages(
     room_id: int,
-    limit: int = 50,    # 추가
-    offset: int = 0,    # 추가
+    limit: int = Query(50, ge=1, le=100),
+    offset: int = Query(0, ge=0),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
 ):
+    _get_participant_room(db, room_id, current_user.id)
     return crud_chat.get_messages(db, room_id, limit, offset)
 
 
-@router.websocket("/ws/{room_id}/{user_id}")
-async def websocket_endpoint(
-    websocket: WebSocket, 
-    room_id: int, 
-    user_id: int
+@router.post("/{room_id}/read", response_model=ChatReadResponse, summary="메시지 읽음 처리")
+async def mark_messages_read(
+    room_id: int,
+    data: ChatReadRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
-    await manager.connect(websocket, room_id)
-    db = SessionLocal() 
+    _get_participant_room(db, room_id, current_user.id)
+    result = crud_chat.mark_messages_as_read(
+        db,
+        room_id=room_id,
+        user_id=current_user.id,
+        last_read_message_id=data.last_read_message_id,
+    )
+    if result is None:
+        raise HTTPException(status_code=404, detail="해당 채팅방의 메시지를 찾을 수 없습니다.")
+    await manager.broadcast(_event_json("READ_UPDATE", result), room_id)
+    return result
+
+
+def _get_websocket_token(websocket: WebSocket) -> Optional[str]:
+    authorization = websocket.headers.get("authorization")
+    if authorization and authorization.lower().startswith("bearer "):
+        return authorization.split(" ", 1)[1].strip()
+    return websocket.query_params.get("token")
+
+
+async def _handle_websocket(
+    websocket: WebSocket,
+    room_id: int,
+    claimed_user_id: Optional[int] = None,
+):
+    db = SessionLocal()
+    connected = False
     try:
+        token = _get_websocket_token(websocket)
+        user = get_user_from_access_token(db, token) if token else None
+        if user is None:
+            await websocket.close(code=4401)
+            return
+        authenticated_user_id = int(user.id)
+        if claimed_user_id is not None and claimed_user_id != authenticated_user_id:
+            await websocket.close(code=4403)
+            return
+        if not crud_chat.is_participant(db, room_id, authenticated_user_id):
+            await websocket.close(code=4403)
+            return
+
+        await manager.connect(websocket, room_id, authenticated_user_id)
+        connected = True
+
         while True:
-            # 1. JSON 문자열을 받음
             try:
-                data_raw = await websocket.receive_text()
-                data = json.loads(data_raw)
-            except json.JSONDecodeError:
-                await websocket.send_text(json.dumps({"type": "ERROR", "message": "잘못된 데이터 형식입니다."}))
-                continue
-            
-            event_type = data.get("type") # "NEW_MESSAGE" 또는 "READ_UPDATE"
+                raw_event = await websocket.receive_text()
+                event = json.loads(raw_event)
+                event_type = event.get("type")
+                payload = event.get("data") or {}
 
-            # [상황 1] 새 메시지 전송
-            if event_type == "NEW_MESSAGE":
-                content = data["data"].get("content")
-                file_id = data["data"].get("file_id") # 파일 ID 전달받음
-                
-                # DB 저장 (파일 첨부 포함)
-                msg = crud_chat.add_message(db, room_id=room_id, user_id=user_id, content=content, file_id=file_id)
-                
-                if msg:
-                    # 프론트엔드에게 보낼 응답 데이터 구성
-                    response = {
-                        "type": "NEW_MESSAGE",
-                        "data": {
-                            "message_id": msg.id,
-                            "user_id": user_id,
-                            "content": content,
-                            "file_id": file_id,
-                            "created_at": str(msg.created_at)
-                        }
-                    }
-                    await manager.broadcast(json.dumps(response, ensure_ascii=False), room_id)
+                if not crud_chat.is_participant(db, room_id, authenticated_user_id):
+                    await websocket.close(code=4403)
+                    break
+
+                if event_type == "NEW_MESSAGE":
+                    message_in = MessageCreate.model_validate(payload)
+                    message = crud_chat.add_message(
+                        db,
+                        room_id=room_id,
+                        user_id=authenticated_user_id,
+                        content=message_in.content,
+                        file_id=message_in.file_id,
+                    )
+                    message_response = MessageResponse.model_validate(message)
+                    await manager.broadcast(
+                        _event_json(
+                            "NEW_MESSAGE",
+                            message_response.model_dump(mode="json"),
+                        ),
+                        room_id,
+                    )
+                elif event_type == "READ_UPDATE":
+                    read_in = ChatReadRequest.model_validate(payload)
+                    result = crud_chat.mark_messages_as_read(
+                        db,
+                        room_id=room_id,
+                        user_id=authenticated_user_id,
+                        last_read_message_id=read_in.last_read_message_id,
+                    )
+                    if result is None:
+                        await websocket.send_text(
+                            _event_json("ERROR", {"message": "해당 채팅방의 메시지를 찾을 수 없습니다."})
+                        )
+                        continue
+                    await manager.broadcast(_event_json("READ_UPDATE", result), room_id)
                 else:
-                    await websocket.send_text(json.dumps({"type": "ERROR", "message": "전송 실패"}))
-
-            # [상황 2] 읽음 처리 요청
-            elif event_type == "READ_UPDATE":
-                # 해당 방의 내 메시지들 읽음 처리 (DB 업데이트)
-                crud_chat.mark_messages_as_read(db, room_id, user_id)
-                
-                # 참여자들에게 "누가 이 방의 메시지를 읽었다"고 전파
-                await manager.broadcast(json.dumps({"type": "READ_UPDATE", "user_id": user_id}), room_id)
-
+                    await websocket.send_text(
+                        _event_json("ERROR", {"message": "지원하지 않는 이벤트 타입입니다."})
+                    )
+            except (json.JSONDecodeError, ValidationError) as exc:
+                await websocket.send_text(
+                    _event_json("ERROR", {"message": "잘못된 이벤트 형식입니다.", "detail": str(exc)})
+                )
     except WebSocketDisconnect:
-        manager.disconnect(websocket, room_id)
-        await manager.broadcast(json.dumps({"type": "INFO", "message": f"User {user_id}님이 퇴장했습니다."}), room_id)
+        pass
     finally:
+        if connected:
+            manager.disconnect(websocket, room_id)
         db.close()
+
+
+@router.websocket("/ws/{room_id}")
+async def websocket_endpoint(websocket: WebSocket, room_id: int):
+    await _handle_websocket(websocket, room_id)
+
+
+@router.websocket("/ws/{room_id}/{user_id}")
+async def legacy_websocket_endpoint(websocket: WebSocket, room_id: int, user_id: int):
+    await _handle_websocket(websocket, room_id, claimed_user_id=user_id)
 
 
 @router.delete("/{room_id}/messages/{message_id}", summary="메시지 삭제")
@@ -130,25 +369,15 @@ async def delete_message(
     room_id: int,
     message_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
 ):
-    # 1. 삭제 시도
-    deleted_msg = crud_chat.delete_message(db, room_id, message_id, current_user.id)
-    
-    if not deleted_msg:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN, 
-            detail="메시지를 삭제할 권한이 없거나 찾을 수 없습니다."
-        )
-        
-    # 2. 채팅방 참여자들에게 삭제 정보 전파
-    broadcast_data = {
-        "type": "DELETE_MESSAGE",
-        "message_id": message_id
-    }
-    # WebSocket 매니저를 통해 브로드캐스트
-    await manager.broadcast(json.dumps(broadcast_data, ensure_ascii=False), room_id)
-    
+    _get_participant_room(db, room_id, current_user.id)
+    if not crud_chat.delete_message(db, room_id, message_id, current_user.id):
+        raise HTTPException(status_code=403, detail="메시지를 삭제할 권한이 없거나 찾을 수 없습니다.")
+    await manager.broadcast(
+        _event_json("DELETE_MESSAGE", {"room_id": room_id, "message_id": message_id}),
+        room_id,
+    )
     return {"message": "메시지가 삭제되었습니다."}
 
 
@@ -156,66 +385,43 @@ async def delete_message(
 async def leave_room(
     room_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
 ):
-    # 1. 나가기 처리
-    success = crud_chat.leave_chat_room(db, room_id, current_user.id)
-    
-    if not success:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, 
-            detail="채팅방에 참여 중이 아니거나 방을 찾을 수 없습니다."
-        )
-    
-    # 2. WebSocket 알림 (퇴장 전파)
-    leave_msg = {
-        "type": "INFO", 
-        "message": f"{current_user.name}님이 나갔습니다."
-    }
-    # manager는 기존에 정의해둔 WebSocketManager 인스턴스
-    await manager.broadcast(json.dumps(leave_msg, ensure_ascii=False), room_id)
+    room = _get_participant_room(db, room_id, current_user.id)
+    if not crud_chat.leave_chat_room(db, room, current_user.id):
+        raise HTTPException(status_code=404, detail="채팅방 참여 정보를 찾을 수 없습니다.")
+    await manager.broadcast(
+        _event_json(
+            "PARTICIPANTS_UPDATED",
+            {"room_id": room_id, "added_user_ids": [], "removed_user_id": current_user.id},
+        ),
+        room_id,
+    )
+    await manager.disconnect_user(room_id, current_user.id, code=1000)
     return {"message": "채팅방에서 나갔습니다."}
-
 
 
 @router.patch("/{room_id}/pin", summary="채팅방 상단 고정/해제")
 def toggle_pin(
     room_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
 ):
-    # CRUD 함수 호출
-    result = crud_chat.toggle_chat_room_pin(db, room_id, current_user.id)
-    
-    if not result:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, 
-            detail="채팅방 참여 정보를 찾을 수 없습니다."
-        )
-        
-    return {"message": "고정 상태가 변경되었습니다.", "is_pinned": result.is_pinned}
+    participant = crud_chat.toggle_chat_room_pin(db, room_id, current_user.id)
+    if participant is None:
+        raise HTTPException(status_code=404, detail="채팅방 참여 정보를 찾을 수 없습니다.")
+    return {"message": "고정 상태가 변경되었습니다.", "is_pinned": participant.is_pinned}
 
-# ==========================================
-# [MY_002] 채팅방 이미지 및 파일 클라우드 조회
-# 작성자 : 천석훈, 김세연, 문호성, 강기민
-# ==========================================
-@router.get("/{room_id}/files", response_model=List[ChatCloudFileResponse], summary="채팅방 클라우드 파일 목록 조회")
+
+@router.get(
+    "/{room_id}/files",
+    response_model=List[ChatCloudFileResponse],
+    summary="채팅방 클라우드 파일 목록 조회",
+)
 def get_chat_files(
     room_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
 ):
-    """
-    특정 채팅방에서 공유된 모든 파일(이미지, 동영상 등)을 최신순으로 조회합니다.
-    - 서버 보관 기간(30일) 만료 여부(is_expired)를 함께 반환합니다.
-    """
-    # 1. 방어 로직: 해당 채팅방의 진짜 참여자가 맞는지 검증 (보안)
-    is_participant = crud_chat.is_participant(db, room_id, current_user.id)
-    if not is_participant:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN, 
-            detail="해당 채팅방의 파일에 접근할 권한이 없습니다."
-        )
-    
-    # 2. 비즈니스 로직(chat_service) 호출하여 데이터 반환
+    _get_participant_room(db, room_id, current_user.id)
     return chat_service.get_chat_cloud_files_service(db=db, room_id=room_id)

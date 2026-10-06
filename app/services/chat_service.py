@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from sqlalchemy.orm import Session
 from app.crud import crud_chat
 
@@ -17,13 +17,16 @@ def get_chat_cloud_files_service(db: Session, room_id: int):
     files = crud_chat.get_chat_room_files(db=db, room_id=room_id)
     
     # 2. 기준 시간(현재 시간) 가져오기
-    now = datetime.now()
+    now = datetime.now(timezone.utc)
     
     # 3. 프론트엔드 전달용 데이터 가공 (is_expired 계산 로직)
     result = []
     for f in files:
         # 파일 등록일(created_at)에 30일을 더해서 '만료일'을 구함
-        expiration_date = f.created_at + timedelta(days=30)
+        created_at = f.created_at
+        if created_at.tzinfo is None:
+            created_at = created_at.replace(tzinfo=timezone.utc)
+        expiration_date = created_at + timedelta(days=30)
         
         # 현재 시간이 만료일을 지났으면 True, 아니면 False
         is_expired = now > expiration_date
