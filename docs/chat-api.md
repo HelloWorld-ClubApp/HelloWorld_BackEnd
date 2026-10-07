@@ -346,6 +346,12 @@ name. It does not receive the original filename or MIME type. The returned URL
 contains ciphertext and must be downloaded as bytes and decrypted before UI
 rendering. Directly assigning it to an image widget will not work.
 
+Use the authenticated `download_url` with a Bearer token. Only current room
+participants can download a chat file. The endpoint returns `401` when no valid
+login is present, `403` for a non-participant, and `410` after 30 days from the
+file's `created_at`. The download response is still ciphertext; the backend
+never decrypts E2EE files.
+
 ### Rotation and errors
 
 Inviting or removing a participant, or registering/revoking a device key,

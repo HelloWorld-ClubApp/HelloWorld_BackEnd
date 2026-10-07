@@ -1,16 +1,21 @@
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Optional
 
-from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile, status
 from fastapi.responses import FileResponse, RedirectResponse
 from sqlalchemy.orm import Session
 
+from app.api.dependencies import get_optional_current_user
 from app.core.database import get_db
 from app.core.file_paths import MAX_UPLOAD_SIZE, UPLOAD_DIR, UPLOAD_URL_PREFIX
-from app.crud import crud_file
+from app.crud import crud_chat, crud_file
+from app.models.user import User
 from app.services import storage_service
 
 
 router = APIRouter()
+CHAT_FILE_RETENTION = timedelta(days=30)
 
 
 def resolve_upload_path(file_url: str) -> Path:
@@ -73,11 +78,41 @@ async def upload_file(
     }
 
 
-@router.get("/{file_id}/download", summary="Download file")
-def download_file(file_id: int, db: Session = Depends(get_db)):
+@router.get(
+    "/{file_id}/download",
+    summary="Download file",
+    openapi_extra={"security": [{}]},
+)
+def download_file(
+    file_id: int,
+    db: Session = Depends(get_db),
+    current_user: Optional[User] = Depends(get_optional_current_user),
+):
     file_obj = crud_file.get_file_by_id(db, file_id)
     if not file_obj:
         raise HTTPException(status_code=404, detail="File not found.")
+
+    if file_obj.chat_room_id is not None:
+        if current_user is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Authentication is required to download chat files.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        if not crud_chat.is_participant(db, file_obj.chat_room_id, current_user.id):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Only current chat room participants may download this file.",
+            )
+
+        created_at = file_obj.created_at
+        if created_at.tzinfo is None:
+            created_at = created_at.replace(tzinfo=timezone.utc)
+        if datetime.now(timezone.utc) > created_at + CHAT_FILE_RETENTION:
+            raise HTTPException(
+                status_code=status.HTTP_410_GONE,
+                detail="This chat file has expired.",
+            )
 
     if storage_service.is_remote_file_url(file_obj.file_url):
         return RedirectResponse(

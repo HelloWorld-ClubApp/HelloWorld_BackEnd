@@ -14,6 +14,11 @@ from app.core.enum.user import JOIN_APPROVER_ROLE_NAMES
 
 # 토큰을 받을 API 주소 설정
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login")
+optional_oauth2_scheme = OAuth2PasswordBearer(
+    tokenUrl="/api/v1/auth/login",
+    auto_error=False,
+    scheme_name="OptionalBearer",
+)
 
 
 def get_user_from_access_token(db: Session, token: str) -> Optional[User]:
@@ -54,6 +59,15 @@ def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(
         raise credentials_exception
         
     return user
+
+
+def get_optional_current_user(
+    token: Optional[str] = Depends(optional_oauth2_scheme),
+    db: Session = Depends(get_db),
+) -> Optional[User]:
+    if token is None:
+        return None
+    return get_user_from_access_token(db, token)
 
 
 
