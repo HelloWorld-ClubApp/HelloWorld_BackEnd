@@ -3,10 +3,11 @@
 from fastapi import Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
 from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 from typing import Optional
 import jwt
 from jwt.exceptions import InvalidTokenError
-from app.core.database import SessionLocal
+from app.core.database import SessionLocal, get_async_db
 from app.core.config import settings
 from app.crud import crud_user
 from app.models.user import User
@@ -58,6 +59,20 @@ def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(
     if user is None:
         raise credentials_exception
         
+    return user
+
+
+async def get_current_user_async(
+    token: str = Depends(oauth2_scheme),
+    db: AsyncSession = Depends(get_async_db),
+):
+    user = await db.run_sync(lambda sync_db: get_user_from_access_token(sync_db, token))
+    if user is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="인증 정보를 확인할 수 없거나 토큰이 만료되었습니다.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
     return user
 
 

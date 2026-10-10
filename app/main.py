@@ -4,9 +4,11 @@ from app.api.v1 import comments, ideas
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
 from contextlib import asynccontextmanager
-from app.core.database import engine, Base, SessionLocal
+from app.core.database import async_engine, engine, Base, SessionLocal
 from app.core.file_paths import UPLOAD_DIR, ensure_upload_dir
+from app.services.chat_event_broker import chat_event_broker
 
 # ==========================================
 # 1. 모델 임포트 (DB 테이블 생성용)
@@ -55,12 +57,15 @@ def init_seed_data():
 # ==========================================
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # 서버 켜질 때
-    Base.metadata.create_all(bind=engine)
-    init_seed_data()
+    await run_in_threadpool(Base.metadata.create_all, bind=engine)
+    await run_in_threadpool(init_seed_data)
+    await chat_event_broker.start()
     print("데이터베이스 테이블 초기화를 완료했습니다.")
-    yield
-    # 서버 꺼질 때 로직 추가 가능
+    try:
+        yield
+    finally:
+        await chat_event_broker.stop()
+        await async_engine.dispose()
 
 # ==========================================
 # FastAPI 앱 생성

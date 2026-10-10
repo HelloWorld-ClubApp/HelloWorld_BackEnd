@@ -1,15 +1,16 @@
 from typing import List
 
 from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
-from app.core.database import get_db
+from app.core.database import get_async_db, get_db
 from app.crud import crud_feed
 from app.schemas.feed import FeedCreate, FeedResponse, FeedUpdate, FeedDetailResponse, FeedShareRequest
 from app.schemas.chat import MessageResponse
-from app.api.dependencies import get_current_user
+from app.api.dependencies import get_current_user, get_current_user_async
 from app.models.user import User
-from app.utils.ws_manager import manager
+from app.services.chat_event_broker import chat_event_broker
 import json
 
 router = APIRouter()
@@ -133,14 +134,16 @@ def get_feed_detail(
 async def share_feed(
     feed_id: int,
     data: FeedShareRequest,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    db: AsyncSession = Depends(get_async_db),
+    current_user: User = Depends(get_current_user_async)
 ):
-    message, error = crud_feed.share_feed_to_chat(
-        db=db,
-        feed_id=feed_id,
-        room_id=data.room_id,
-        user_id=current_user.id
+    message, error = await db.run_sync(
+        lambda sync_db: crud_feed.share_feed_to_chat(
+            db=sync_db,
+            feed_id=feed_id,
+            room_id=data.room_id,
+            user_id=current_user.id,
+        )
     )
 
     # 피드 없음
@@ -180,12 +183,12 @@ async def share_feed(
         "data": message_response.model_dump(mode="json"),
     }
 
-    await manager.broadcast(
+    await chat_event_broker.publish(
+        data.room_id,
         json.dumps(
             broadcast_data,
             ensure_ascii=False
         ),
-        data.room_id
     )
 
     return {

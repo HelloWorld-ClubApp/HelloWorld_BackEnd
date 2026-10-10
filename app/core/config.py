@@ -19,6 +19,8 @@ class Settings(BaseSettings):
     SUPABASE_S3_REGION: str = "ap-northeast-1"
     SUPABASE_S3_ACCESS_KEY_ID: Optional[str] = None
     SUPABASE_S3_SECRET_ACCESS_KEY: Optional[str] = None
+    REDIS_URL: Optional[str] = None
+    CHAT_REDIS_CHANNEL: str = "softwareclub:chat-events"
     
     # Pydantic v2 방식의 설정
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")

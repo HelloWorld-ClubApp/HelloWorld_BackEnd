@@ -4,10 +4,12 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile, status
 from fastapi.responses import FileResponse, RedirectResponse
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app.api.dependencies import get_optional_current_user
-from app.core.database import get_db
+from app.core.database import get_async_db, get_db
 from app.core.file_paths import MAX_UPLOAD_SIZE, UPLOAD_DIR, UPLOAD_URL_PREFIX
 from app.crud import crud_chat, crud_file
 from app.models.user import User
@@ -40,7 +42,7 @@ def resolve_upload_path(file_url: str) -> Path:
 async def upload_file(
     request: Request,
     file: UploadFile = File(...),
-    db: Session = Depends(get_db),
+    db: AsyncSession = Depends(get_async_db),
 ):
     content = await file.read()
     if len(content) > MAX_UPLOAD_SIZE:
@@ -48,33 +50,45 @@ async def upload_file(
 
     original_name = storage_service.get_original_name(file.filename)
     file_type = file.content_type or "application/octet-stream"
-    stored_file = storage_service.upload_bytes_to_storage(
+    stored_file = await run_in_threadpool(
+        storage_service.upload_bytes_to_storage,
         content=content,
         original_name=original_name,
         content_type=file_type,
         folder="uploads",
     )
 
-    file_obj = crud_file.create_file(
-        db,
-        url=stored_file.file_url,
-        file_type=file_type,
-        size=len(content),
-        name=original_name,
-    )
+    def persist(sync_db: Session):
+        file_obj = crud_file.create_file(
+            sync_db,
+            url=stored_file.file_url,
+            file_type=file_type,
+            size=len(content),
+            name=original_name,
+        )
+        return {"id": file_obj.id, "file_url": file_obj.file_url}
+
+    try:
+        file_data = await db.run_sync(persist)
+    except Exception:
+        await run_in_threadpool(
+            storage_service.delete_object_from_storage,
+            stored_file.object_key,
+        )
+        raise
 
     base_url = str(request.base_url).rstrip("/")
     file_absolute_url = (
-        file_obj.file_url
-        if storage_service.is_remote_file_url(file_obj.file_url)
-        else f"{base_url}{file_obj.file_url}"
+        file_data["file_url"]
+        if storage_service.is_remote_file_url(file_data["file_url"])
+        else f"{base_url}{file_data['file_url']}"
     )
     return {
-        "file_id": file_obj.id,
-        "file_url": file_obj.file_url,
+        "file_id": file_data["id"],
+        "file_url": file_data["file_url"],
         "file_absolute_url": file_absolute_url,
-        "download_url": f"/api/v1/files/{file_obj.id}/download",
-        "download_absolute_url": f"{base_url}/api/v1/files/{file_obj.id}/download",
+        "download_url": f"/api/v1/files/{file_data['id']}/download",
+        "download_absolute_url": f"{base_url}/api/v1/files/{file_data['id']}/download",
     }
 
 
