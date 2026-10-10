@@ -9,6 +9,7 @@ from contextlib import asynccontextmanager
 from app.core.database import async_engine, engine, Base, SessionLocal
 from app.core.file_paths import UPLOAD_DIR, ensure_upload_dir
 from app.services.chat_event_broker import chat_event_broker
+from app.core.database import close_database_connections
 
 # ==========================================
 # 1. 모델 임포트 (DB 테이블 생성용)
@@ -65,7 +66,7 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         await chat_event_broker.stop()
-        await async_engine.dispose()
+        await close_database_connections()
 
 # ==========================================
 # FastAPI 앱 생성
