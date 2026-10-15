@@ -8,7 +8,8 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 # 👇 내 프로젝트 환경에 맞게 DB 세션과 유저 인증 함수 경로를 맞춰야 함! (기존 라우터 파일 참고)
-from app.api.dependencies import get_db, get_current_user 
+from app.api.dependencies import get_current_user
+from app.core.database import get_db
 from app.crud import crud_idea
 from app.schemas.idea import IdeaCreate, IdeaResponse
 

@@ -4,8 +4,12 @@
 # Sync + Async 지원
 # ============================================
 
-from sqlalchemy import create_engine
+import logging
+import time
+
+from sqlalchemy import create_engine, event
 from sqlalchemy.engine import make_url
+from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 from sqlalchemy.ext.asyncio import (
     AsyncSession,
     async_sessionmaker,
@@ -23,13 +27,15 @@ from app.core.config import settings
 # 1. DB 연결 풀 설정
 # ============================================
 
-# Supabase Session Pooler 최대 연결 수 15개
-# 다른 서버 및 DB 관리 도구의 연결도 고려해
-# 단일 서버 프로세스에서 최대 4개만 사용
-DB_POOL_SIZE = 2
-DB_MAX_OVERFLOW = 0
-DB_POOL_TIMEOUT = 10
-DB_POOL_RECYCLE = 300
+logger = logging.getLogger(__name__)
+
+DB_SYNC_POOL_SIZE = settings.DB_SYNC_POOL_SIZE
+DB_SYNC_MAX_OVERFLOW = settings.DB_SYNC_MAX_OVERFLOW
+DB_ASYNC_POOL_SIZE = settings.DB_ASYNC_POOL_SIZE
+DB_ASYNC_MAX_OVERFLOW = settings.DB_ASYNC_MAX_OVERFLOW
+DB_POOL_TIMEOUT = settings.DB_POOL_TIMEOUT_SECONDS
+DB_POOL_RECYCLE = settings.DB_POOL_RECYCLE_SECONDS
+DB_CONNECTION_HOLD_WARNING = settings.DB_CONNECTION_HOLD_WARNING_SECONDS
 
 
 # ============================================
@@ -66,8 +72,8 @@ def build_async_database_url(database_url: str) -> str:
 engine = create_engine(
     settings.DATABASE_URL,
 
-    pool_size=DB_POOL_SIZE,
-    max_overflow=DB_MAX_OVERFLOW,
+    pool_size=DB_SYNC_POOL_SIZE,
+    max_overflow=DB_SYNC_MAX_OVERFLOW,
     pool_timeout=DB_POOL_TIMEOUT,
     pool_recycle=DB_POOL_RECYCLE,
     pool_pre_ping=True,
@@ -92,8 +98,8 @@ SessionLocal = sessionmaker(
 async_engine = create_async_engine(
     build_async_database_url(settings.DATABASE_URL),
 
-    pool_size=DB_POOL_SIZE,
-    max_overflow=DB_MAX_OVERFLOW,
+    pool_size=DB_ASYNC_POOL_SIZE,
+    max_overflow=DB_ASYNC_MAX_OVERFLOW,
     pool_timeout=DB_POOL_TIMEOUT,
     pool_recycle=DB_POOL_RECYCLE,
     pool_pre_ping=True,
@@ -112,6 +118,43 @@ AsyncSessionLocal = async_sessionmaker(
 )
 
 
+def _install_pool_monitor(monitored_engine, label: str) -> None:
+    @event.listens_for(monitored_engine, "checkout")
+    def record_checkout(dbapi_connection, connection_record, connection_proxy):
+        connection_record.info["checked_out_at"] = time.monotonic()
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                "%s DB connection checked out; %s",
+                label,
+                monitored_engine.pool.status(),
+            )
+
+    @event.listens_for(monitored_engine, "checkin")
+    def record_checkin(dbapi_connection, connection_record):
+        checked_out_at = connection_record.info.pop("checked_out_at", None)
+        if checked_out_at is None:
+            return
+
+        held_seconds = time.monotonic() - checked_out_at
+        if held_seconds >= DB_CONNECTION_HOLD_WARNING:
+            logger.warning(
+                "%s DB connection held for %.3fs; %s",
+                label,
+                held_seconds,
+                monitored_engine.pool.status(),
+            )
+        elif logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                "%s DB connection checked in; %s",
+                label,
+                monitored_engine.pool.status(),
+            )
+
+
+_install_pool_monitor(engine, "sync")
+_install_pool_monitor(async_engine.sync_engine, "async")
+
+
 # ============================================
 # 7. SQLAlchemy Base
 # ============================================
@@ -126,12 +169,24 @@ Base = declarative_base()
 def get_db():
 
     db = SessionLocal()
+    started_at = time.monotonic()
 
     try:
         yield db
 
+    except SQLAlchemyTimeoutError:
+        logger.exception("Sync DB pool checkout timed out; %s", engine.pool.status())
+        raise
+
     finally:
         db.close()
+        elapsed = time.monotonic() - started_at
+        if elapsed >= DB_CONNECTION_HOLD_WARNING:
+            logger.warning(
+                "Sync DB session remained open for %.3fs; %s",
+                elapsed,
+                engine.pool.status(),
+            )
 
 
 # ============================================
@@ -140,8 +195,24 @@ def get_db():
 
 async def get_async_db():
 
-    async with AsyncSessionLocal() as db:
-        yield db
+    started_at = time.monotonic()
+    try:
+        async with AsyncSessionLocal() as db:
+            yield db
+    except SQLAlchemyTimeoutError:
+        logger.exception(
+            "Async DB pool checkout timed out; %s",
+            async_engine.sync_engine.pool.status(),
+        )
+        raise
+    finally:
+        elapsed = time.monotonic() - started_at
+        if elapsed >= DB_CONNECTION_HOLD_WARNING:
+            logger.warning(
+                "Async DB session remained open for %.3fs; %s",
+                elapsed,
+                async_engine.sync_engine.pool.status(),
+            )
 
 
 # ============================================

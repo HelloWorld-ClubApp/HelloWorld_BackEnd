@@ -2,7 +2,7 @@
 # 작성자 : 엄인섭
 from fastapi import APIRouter, Depends, status, HTTPException
 from sqlalchemy.orm import Session
-from app.api.dependencies import get_db
+from app.core.database import get_db
 from app.schemas.user import UserCreate, UserResponse, UserLogin, PasswordResetRequest, PasswordResetVerify, PasswordResetConfirm
 from app.schemas.token import Token
 from app.services import auth_service

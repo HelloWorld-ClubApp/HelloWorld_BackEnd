@@ -6,10 +6,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 from contextlib import asynccontextmanager
-from app.core.database import async_engine, engine, Base, SessionLocal
+from app.core.database import Base, SessionLocal, close_database_connections, engine
 from app.core.file_paths import UPLOAD_DIR, ensure_upload_dir
 from app.services.chat_event_broker import chat_event_broker
-from app.core.database import close_database_connections
 
 # ==========================================
 # 1. 모델 임포트 (DB 테이블 생성용)

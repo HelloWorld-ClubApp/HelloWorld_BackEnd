@@ -5,7 +5,8 @@ from sqlalchemy.orm import Session
 from typing import List
 
 # 동아리 프로젝트 구조에 맞춘 의존성 주입 (경로 확인 필수!)
-from app.api.dependencies import get_db, get_current_user 
+from app.api.dependencies import get_current_user
+from app.core.database import get_db
 from app.schemas.comment import CommentCreate, CommentResponse
 from app.services.comment_service import CommentService
 from app.models.user import User

@@ -7,7 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from typing import Optional
 import jwt
 from jwt.exceptions import InvalidTokenError
-from app.core.database import SessionLocal, get_async_db
+from app.core.database import get_async_db, get_db
 from app.core.config import settings
 from app.crud import crud_user
 from app.models.user import User
@@ -35,14 +35,6 @@ def get_user_from_access_token(db: Session, token: str) -> Optional[User]:
     if user is None or user.is_deleted:
         return None
     return user
-
-def get_db():
-    """DB 세션을 생성하고 요청이 끝나면 닫아줍니다."""
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
 
 def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(get_db)):
     """

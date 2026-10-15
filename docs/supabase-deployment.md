@@ -34,9 +34,36 @@ SUPABASE_S3_ENDPOINT=https://fwupktfmwgopspeuztte.storage.supabase.co/storage/v1
 SUPABASE_S3_REGION=ap-northeast-1
 SUPABASE_S3_ACCESS_KEY_ID=<S3_ACCESS_KEY_ID>
 SUPABASE_S3_SECRET_ACCESS_KEY=<S3_SECRET_ACCESS_KEY>
+DB_SYNC_POOL_SIZE=4
+DB_SYNC_MAX_OVERFLOW=1
+DB_ASYNC_POOL_SIZE=2
+DB_ASYNC_MAX_OVERFLOW=1
+DB_POOL_TIMEOUT_SECONDS=5
+DB_POOL_RECYCLE_SECONDS=300
+DB_CONNECTION_HOLD_WARNING_SECONDS=2
 ```
 
 Use the Supavisor pooler URL above for local deployment if the direct DB host only resolves to IPv6.
+
+### Connection pool budget
+
+Authentication and each API handler share one request-scoped database session. Do not define another `get_db()` dependency outside `app/core/database.py`, because FastAPI caches dependencies by callable identity.
+
+The default pool budget for one backend process is:
+
+```text
+sync:  DB_SYNC_POOL_SIZE + DB_SYNC_MAX_OVERFLOW   = 5
+async: DB_ASYNC_POOL_SIZE + DB_ASYNC_MAX_OVERFLOW = 3
+total per process                                  = 8
+```
+
+Before increasing these values, confirm the Supabase pooler connection limit and include every backend worker, migration process, and database administration connection. The backend worker budget is:
+
+```text
+worker count x total per process
+```
+
+For example, two workers with the defaults can open up to 16 connections, so lower the per-process values when the project limit is 15. A connection held longer than `DB_CONNECTION_HOLD_WARNING_SECONDS` produces a warning with the pool status. Set the application log level to `DEBUG` temporarily to log every checkout and checkin while diagnosing a leak.
 
 ## 4. DB initialization and migration
 

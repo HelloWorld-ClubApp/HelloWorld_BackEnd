@@ -2,6 +2,7 @@
 # 작성자 : 엄인섭
 import os
 from typing import Optional
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class Settings(BaseSettings):
@@ -11,6 +12,14 @@ class Settings(BaseSettings):
     EMAIL_USER: str
     EMAIL_PASSWORD: str
     EMAIL_FROM: str
+
+    DB_SYNC_POOL_SIZE: int = Field(default=4, ge=1)
+    DB_SYNC_MAX_OVERFLOW: int = Field(default=1, ge=0)
+    DB_ASYNC_POOL_SIZE: int = Field(default=2, ge=1)
+    DB_ASYNC_MAX_OVERFLOW: int = Field(default=1, ge=0)
+    DB_POOL_TIMEOUT_SECONDS: float = Field(default=5.0, gt=0)
+    DB_POOL_RECYCLE_SECONDS: int = Field(default=300, gt=0)
+    DB_CONNECTION_HOLD_WARNING_SECONDS: float = Field(default=2.0, gt=0)
 
     SUPABASE_URL: Optional[str] = None
     SUPABASE_STORAGE_BUCKET: str = "uploads"
