@@ -1819,8 +1819,6 @@ Frontend Contract
 
 ### 엄인섭(https://github.com/EddieEom)
 
-위 협업 영역을 제외한 Backend 주요 기능을 구현했습니다.
-
 ### Authentication
 
 * 회원가입
@@ -1899,8 +1897,6 @@ Frontend Contract
 ---
 
 ## 🔧 Final Integration & Refactoring
-
-### 엄인섭
 
 프로젝트 후반에는 특정 기능 하나보다
 전체 Backend가 동일한 데이터 규격과 Business Rule을 사용하도록 통합하는 작업을 담당했습니다.
